@@ -145,6 +145,41 @@ impl EnhancedCapabilities {
         }
         properties
     }
+
+    /// Whether the client advertised Enhanced RTMP support in its `connect`.
+    ///
+    /// Add server capability fields to the connect `_result` only when this is
+    /// `true`. In Enhanced RTMP the server states its support in answer to the
+    /// client's advertisement. Some legacy encoders, such as the Blackmagic ATEM
+    /// Mini Pro, disconnect when a reply carries capability fields they did not
+    /// ask for.
+    ///
+    /// `fourCcList`, `videoFourCcInfoMap`, `audioFourCcInfoMap` and `capsEx`
+    /// count in any shape. Only an Enhanced RTMP client sends them, and
+    /// [`Self::parse`] reports a malformed one. `videoFunction` and
+    /// `audioFunction` predate Enhanced RTMP, because Flash-era clients send
+    /// them. So only a `videoFunction` that sets a flag Enhanced RTMP added
+    /// counts: HDR (`0x2`), metadata frames (`0x4`) or large-scale tile (`0x8`).
+    /// Client seek (`0x1`) is a Flash-era flag.
+    pub fn advertises_enhanced_rtmp(&self) -> bool {
+        self.four_cc_list.is_some()
+            || self.video_four_cc_info_map.is_some()
+            || self.audio_four_cc_info_map.is_some()
+            || self.caps_ex.is_some()
+            || self
+                .video_function
+                .as_ref()
+                .is_some_and(sets_enhanced_video_function)
+    }
+}
+
+/// The `videoFunction` flags Enhanced RTMP added: HDR (`0x2`), metadata frames
+/// (`0x4`) and large-scale tile (`0x8`).
+const ENHANCED_VIDEO_FUNCTION_FLAGS: u32 = 0x0e;
+
+fn sets_enhanced_video_function(value: &Amf0Value) -> bool {
+    valid_u32(value)
+        && matches!(value, Amf0Value::Number(flags) if (*flags as u32) & ENHANCED_VIDEO_FUNCTION_FLAGS != 0)
 }
 
 fn valid_four_cc_list(value: &Amf0Value) -> bool {
@@ -217,5 +252,84 @@ mod tests {
                 EnhancedCapabilities::parse(&properties, EnhancedValidationMode::Strict).is_err()
             );
         }
+    }
+
+    fn advertises(properties: Amf0Object) -> bool {
+        EnhancedCapabilities::from_connect_properties(&properties).advertises_enhanced_rtmp()
+    }
+
+    #[test]
+    fn a_legacy_connect_advertises_nothing() {
+        // What FMLE and Flash-era encoders send.
+        let properties = Amf0Object::from([
+            ("app".into(), Amf0Value::Utf8String("live".into())),
+            ("flashVer".into(), Amf0Value::Utf8String("FMLE/3.0".into())),
+            (
+                "tcUrl".into(),
+                Amf0Value::Utf8String("rtmp://edge/live".into()),
+            ),
+            ("audioCodecs".into(), Amf0Value::Number(3575.0)),
+            ("videoCodecs".into(), Amf0Value::Number(252.0)),
+            ("videoFunction".into(), Amf0Value::Number(1.0)),
+            ("audioFunction".into(), Amf0Value::Number(1.0)),
+        ]);
+        assert!(!advertises(properties));
+        assert!(!advertises(Amf0Object::new()));
+    }
+
+    #[test]
+    fn each_enhanced_field_is_an_advertisement() {
+        let fields = [
+            (
+                "fourCcList",
+                Amf0Value::StrictArray(vec![Amf0Value::Utf8String("hvc1".into())]),
+            ),
+            (
+                "videoFourCcInfoMap",
+                Amf0Value::Object(Amf0Object::from([("*".into(), Amf0Value::Number(1.0))])),
+            ),
+            (
+                "audioFourCcInfoMap",
+                Amf0Value::Object(Amf0Object::from([("Opus".into(), Amf0Value::Number(1.0))])),
+            ),
+            ("capsEx", Amf0Value::Number(0.0)),
+            // A malformed field still comes from a client that knows the name.
+            ("fourCcList", Amf0Value::Null),
+        ];
+        for (name, value) in fields {
+            let properties = Amf0Object::from([(name.into(), value.clone())]);
+            assert!(advertises(properties), "{name} = {value:?}");
+        }
+    }
+
+    #[test]
+    fn only_enhanced_video_function_flags_are_an_advertisement() {
+        let cases = [
+            (Amf0Value::Number(0.0), false),
+            (Amf0Value::Number(1.0), false),
+            (Amf0Value::Number(2.0), true),
+            (Amf0Value::Number(3.0), true),
+            (Amf0Value::Number(4.0), true),
+            (Amf0Value::Number(8.0), true),
+            (Amf0Value::Number(15.0), true),
+            (Amf0Value::Number(16.0), false),
+            (Amf0Value::Number(17.0), false),
+            (Amf0Value::Number(18.0), true),
+            (Amf0Value::Number(2.5), false),
+            (Amf0Value::Number(-2.0), false),
+            (Amf0Value::Number(f64::NAN), false),
+            (Amf0Value::Number(f64::INFINITY), false),
+            (Amf0Value::Utf8String("2".into()), false),
+        ];
+        for (value, expected) in cases {
+            let properties = Amf0Object::from([("videoFunction".into(), value.clone())]);
+            assert_eq!(
+                advertises(properties),
+                expected,
+                "videoFunction = {value:?}"
+            );
+        }
+        let audio_only = Amf0Object::from([("audioFunction".into(), Amf0Value::Number(15.0))]);
+        assert!(!advertises(audio_only));
     }
 }
