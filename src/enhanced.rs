@@ -155,12 +155,21 @@ impl EnhancedCapabilities {
     /// ask for.
     ///
     /// `fourCcList`, `videoFourCcInfoMap`, `audioFourCcInfoMap` and `capsEx`
-    /// count in any shape. Only an Enhanced RTMP client sends them, and
-    /// [`Self::parse`] reports a malformed one. `videoFunction` and
-    /// `audioFunction` predate Enhanced RTMP, because Flash-era clients send
-    /// them. So only a `videoFunction` that sets a flag Enhanced RTMP added
-    /// counts: HDR (`0x2`), metadata frames (`0x4`) or large-scale tile (`0x8`).
-    /// Client seek (`0x1`) is a Flash-era flag.
+    /// count in any shape. Only an Enhanced RTMP client sends them.
+    ///
+    /// `videoFunction` and `audioFunction` predate Enhanced RTMP, because
+    /// Flash-era clients send them. So `audioFunction` never counts, and
+    /// `videoFunction` counts only when it is an unsigned 32-bit integer that
+    /// sets a flag Enhanced RTMP added: HDR (`0x2`), metadata frames (`0x4`) or
+    /// large-scale tile (`0x8`). Client seek (`0x1`) is a Flash-era flag. Other
+    /// bits do not count, but they do not cancel those flags either.
+    ///
+    /// This method reads the values as extracted and does not validate them.
+    /// After [`Self::from_connect_properties`], or [`Self::parse`] in
+    /// [`EnhancedValidationMode::Passthrough`], a malformed field such as
+    /// `fourCcList: null` or `videoFunction: 0x12` still counts, and
+    /// `invalid_fields` names it. [`EnhancedValidationMode::Strict`] parsing
+    /// rejects both before this method can run.
     pub fn advertises_enhanced_rtmp(&self) -> bool {
         self.four_cc_list.is_some()
             || self.video_four_cc_info_map.is_some()
@@ -315,6 +324,9 @@ mod tests {
             (Amf0Value::Number(16.0), false),
             (Amf0Value::Number(17.0), false),
             (Amf0Value::Number(18.0), true),
+            (Amf0Value::Number(f64::from(u32::MAX)), true),
+            // Beyond u32: a saturating cast would turn this into all flags set.
+            (Amf0Value::Number(f64::from(u32::MAX) + 1.0), false),
             (Amf0Value::Number(2.5), false),
             (Amf0Value::Number(-2.0), false),
             (Amf0Value::Number(f64::NAN), false),
